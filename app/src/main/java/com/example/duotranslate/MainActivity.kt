@@ -1,8 +1,15 @@
 package com.example.duotranslate
 
 import android.Manifest
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageInstaller
+import android.net.Uri
 import android.os.*
+import android.provider.Settings
 import android.speech.*
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
@@ -55,6 +62,8 @@ class MainActivity : ComponentActivity() {
     @Volatile private var roomTopic: String? = null
     @Volatile private var roomConn: HttpURLConnection? = null
     private val me = java.util.UUID.randomUUID().toString().take(8)
+    private var update by mutableStateOf<Pair<String, String>?>(null)  // newer version name to its APK link
+    private val updateAction = "com.example.duotranslate.UPDATE_STATUS"
 
     private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {}
 
@@ -83,6 +92,9 @@ class MainActivity : ComponentActivity() {
             perms.add(Manifest.permission.NEARBY_WIFI_DEVICES)
         }
         permLauncher.launch(perms.toTypedArray())
+        val filter = IntentFilter(updateAction)
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(updateReceiver, filter, RECEIVER_NOT_EXPORTED) else registerReceiver(updateReceiver, filter)
+        checkForUpdate()
 
         setContent {
             MaterialTheme(if (dark ?: isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
@@ -100,6 +112,9 @@ class MainActivity : ComponentActivity() {
                 TextButton({ dark = !isDark; getPreferences(MODE_PRIVATE).edit().putBoolean("dark", !isDark).apply() }) {
                     Text(if (isDark) "Light mode" else "Dark mode")
                 }
+            }
+            update?.let { (name, url) ->
+                Button({ installUpdate(url) }, Modifier.fillMaxWidth()) { Text("Update to version $name") }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Choice(!solo, "Two phones") { setMode(false) }
@@ -479,8 +494,76 @@ class MainActivity : ComponentActivity() {
         })
     }
 
+    private fun checkForUpdate() {
+        Thread {
+            runCatching {
+                val c = URL("https://api.github.com/repos/killercats1/DuoTranslate/releases/latest").openConnection() as HttpURLConnection
+                try {
+                    c.connectTimeout = 8000
+                    c.readTimeout = 8000
+                    val json = JSONObject(c.inputStream.bufferedReader().readText())
+                    // Releases are tagged v1.<build number>, and the build number is the version code
+                    val name = json.getString("tag_name").removePrefix("v")
+                    val assets = json.getJSONArray("assets")
+                    val apk = (0 until assets.length()).map { assets.getJSONObject(it) }.first { it.getString("name").endsWith(".apk") }
+                    if (name.substringAfterLast('.').toInt() > BuildConfig.VERSION_CODE)
+                        runOnUiThread { update = name to apk.getString("browser_download_url") }
+                } finally {
+                    c.disconnect()
+                }
+            }
+        }.start()
+    }
+
+    private fun installUpdate(url: String) {
+        if (!packageManager.canRequestPackageInstalls()) {
+            status = "Allow Duo Translate to install apps, then tap Update again"
+            startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+            return
+        }
+        status = "Downloading update…"
+        Thread {
+            try {
+                val installer = packageManager.packageInstaller
+                val id = installer.createSession(PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL))
+                installer.openSession(id).use { session ->
+                    val c = URL(url).openConnection() as HttpURLConnection
+                    try {
+                        c.connectTimeout = 8000
+                        c.readTimeout = 30000
+                        c.inputStream.use { input ->
+                            session.openWrite("update.apk", 0, -1).use { out -> input.copyTo(out); session.fsync(out) }
+                        }
+                    } finally {
+                        c.disconnect()
+                    }
+                    val done = PendingIntent.getBroadcast(this, id, Intent(updateAction).setPackage(packageName), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
+                    session.commit(done.intentSender)
+                }
+                runOnUiThread { status = "Installing update…" }
+            } catch (e: Exception) {
+                runOnUiThread { status = "Update failed: ${e.message}" }
+            }
+        }.start()
+    }
+
+    private val updateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
+                PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                    // Android asks the person to confirm before replacing the app
+                    @Suppress("DEPRECATION") val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+                    if (confirm != null) startActivity(confirm)
+                }
+                PackageInstaller.STATUS_SUCCESS -> {}
+                else -> status = "Update failed: ${intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "cancelled"}"
+            }
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
+        unregisterReceiver(updateReceiver)
         main.removeCallbacksAndMessages(null)
         recognizer?.destroy()
         tts?.shutdown()
